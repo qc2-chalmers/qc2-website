@@ -1,6 +1,6 @@
 #!/bin/sh
-# Fallback used by the Vercel build when the toolkit docs could not be mirrored
-# (python3 missing, docs server unreachable, ...). The site still deploys and
+# Fallback used by the Vercel build when the toolkit docs could not be downloaded
+# (release missing, GitHub unreachable, ...). The site still deploys and
 # the docs link shows a friendly page instead of a 404.
 mkdir -p toolkit-docs
 cat > toolkit-docs/index.html <<'HTML'

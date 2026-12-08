@@ -26,7 +26,7 @@ build/
 
 # Logs
 *.log
-# Toolkit docs: fetched during the Vercel build (vercel.json), never committed
+# Toolkit docs: built nightly by .github/workflows/toolkit-docs.yml, downloaded by the Vercel build
 toolkit-docs/
 _site/
 
