@@ -1,0 +1,159 @@
+# Builds the calibration toolkit documentation every night and redeploys the website.
+#
+#   1. builds the Sphinx docs of bragi-quantum and the Bloch-sphere widget they
+#      embed (bloch-sphere-rs), both from their public repositories;
+#   2. assembles them with scripts/assemble_docs.py and uploads the result as
+#      toolkit-docs.tar.gz to the "toolkit-docs" release of this repository;
+#   3. pushes an empty commit to main, so Vercel redeploys the website as after
+#      any merge: its build (vercel.json) downloads that archive into
+#      toolkit-docs/ (scripts/fetch_docs.sh).
+#
+# The nightly run does nothing when neither repository (nor the assemble script)
+# changed since the last published build. "Run workflow" in the Actions tab
+# always rebuilds. No setup is needed: the first run happens when this file
+# reaches main.
+
+name: Toolkit docs
+
+on:
+  schedule:
+    # TEMPORARY, to check the scheduled trigger right after merging: every 10 minutes.
+    # Set back to the nightly schedule once it works:  - cron: "0 2 * * *"
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - scripts/assemble_docs.py
+      - .github/workflows/toolkit-docs.yml
+  # On a pull request that changes the pipeline: build and check only, publish nothing.
+  pull_request:
+    paths:
+      - scripts/assemble_docs.py
+      - scripts/fetch_docs.sh
+      - .github/workflows/toolkit-docs.yml
+
+permissions:
+  contents: write # upload the archive to the release and push to main
+
+concurrency:
+  group: toolkit-docs
+  cancel-in-progress: false
+
+env:
+  BRAGI_REPO: https://git.chalmers.se/mc2/qt/qc/bragi-quantum.git
+  BLOCH_REPO: https://git.chalmers.se/axean/bloch-sphere-rs.git
+  RELEASE_TAG: toolkit-docs
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out the website
+        uses: actions/checkout@v4
+
+      - name: Check for changes
+        id: check
+        run: |
+          bragi=$(git ls-remote "$BRAGI_REPO" HEAD | cut -f1)
+          bloch=$(git ls-remote "$BLOCH_REPO" HEAD | cut -f1)
+          stamp="bragi-quantum $bragi, bloch-sphere-rs $bloch, assemble_docs.py $(git hash-object scripts/assemble_docs.py)"
+          published=$(gh release view "$RELEASE_TAG" --json body --jq .body 2>/dev/null || true)
+          echo "stamp=$stamp" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$stamp" = "$published" ]; then
+            echo "Nothing changed since the last build: $stamp"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out bragi-quantum and bloch-sphere-rs
+        if: steps.check.outputs.build == 'true'
+        run: |
+          git clone --depth 1 "$BRAGI_REPO" bragi
+          git clone --depth 1 "$BLOCH_REPO" bloch
+
+      # --- Sphinx docs ---------------------------------------------------------
+      - name: Set up uv
+        if: steps.check.outputs.build == 'true'
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: bragi/uv.lock
+
+      - name: Install system libraries for Qt
+        if: steps.check.outputs.build == 'true'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgl1 libegl1 libxkbcommon0
+
+      - name: Build the docs
+        if: steps.check.outputs.build == 'true'
+        working-directory: bragi
+        run: |
+          uv sync --group docs
+          uv run make -C docs html
+
+      # --- Bloch-sphere widget (Rust -> WebAssembly) ---------------------------
+      - name: Set up Rust for WebAssembly
+        if: steps.check.outputs.build == 'true'
+        run: |
+          rustup target add wasm32-unknown-unknown
+          curl -fsSL https://github.com/trunk-rs/trunk/releases/latest/download/trunk-x86_64-unknown-linux-gnu.tar.gz \
+            | tar -xz -C /usr/local/bin
+
+      - name: Cache the Rust build
+        if: steps.check.outputs.build == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bloch
+
+      - name: Build the Bloch-sphere widget
+        if: steps.check.outputs.build == 'true'
+        working-directory: bloch
+        run: trunk build --release --public-url ./
+
+      # --- Publish ---------------------------------------------------------------
+      - name: Assemble and package
+        if: steps.check.outputs.build == 'true'
+        run: |
+          python3 scripts/assemble_docs.py bragi/docs/_build/html bloch/dist
+          tar -czf toolkit-docs.tar.gz toolkit-docs
+
+      - name: Keep the archive of a pull-request build
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: toolkit-docs
+          path: toolkit-docs.tar.gz
+          retention-days: 7
+
+      - name: Upload to the release
+        if: steps.check.outputs.build == 'true' && github.event_name != 'pull_request'
+        run: |
+          gh release view "$RELEASE_TAG" > /dev/null 2>&1 \
+            || gh release create "$RELEASE_TAG" --title "Toolkit docs (built nightly)" --notes "" --latest=false
+          gh release upload "$RELEASE_TAG" toolkit-docs.tar.gz --clobber
+
+      # A commit pushed with the workflow token does not start other workflows,
+      # but Vercel deploys it like any other push to main.
+      - name: Redeploy the website on Vercel
+        if: steps.check.outputs.build == 'true' && github.event_name != 'pull_request'
+        env:
+          STAMP: ${{ steps.check.outputs.stamp }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for attempt in 1 2 3; do
+            git fetch --quiet origin main
+            git checkout --quiet --detach origin/main
+            git commit --quiet --allow-empty -m "Update toolkit docs" -m "$STAMP"
+            if git push --quiet origin HEAD:main; then
+              # Recorded only now, so a run that could not redeploy is retried the next night.
+              gh release edit "$RELEASE_TAG" --notes "$STAMP"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::Could not push to main: the docs are uploaded but the site was not redeployed."
+          exit 1
