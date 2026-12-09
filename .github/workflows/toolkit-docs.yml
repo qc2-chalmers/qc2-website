@@ -18,7 +18,6 @@ name: Toolkit docs
 on:
   schedule:
     - cron: "0 2 * * *" # every night at 02:00 UTC
-    - cron: "0 19 * * *" # TEMPORARY: one-off check of the scheduled trigger, remove once it has run
   workflow_dispatch:
   push:
     branches: [main]
