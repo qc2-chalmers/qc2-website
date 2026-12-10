@@ -1,14 +1,15 @@
 # Builds the calibration toolkit documentation every night and redeploys the website.
 #
-#   1. builds the Sphinx docs of bragi-quantum and the Bloch-sphere widget they
-#      embed (bloch-sphere-rs), both from their public repositories;
-#   2. assembles them with scripts/assemble_docs.py and uploads the result as
+#   1. builds the Sphinx docs of bragi-quantum from its public repository,
+#      without the interactive Bloch-sphere widget they embed
+#      (scripts/strip_bloch_sphere.py takes it out of the sources first);
+#   2. checks them with scripts/assemble_docs.py and uploads the result as
 #      toolkit-docs.tar.gz to the "toolkit-docs" release of this repository;
 #   3. pushes an empty commit to main, so Vercel redeploys the website as after
 #      any merge: its build (vercel.json) downloads that archive into
 #      toolkit-docs/ (scripts/fetch_docs.sh).
 #
-# The nightly run does nothing when neither repository (nor the assemble script)
+# The nightly run does nothing when neither bragi-quantum nor the two scripts
 # changed since the last published build. "Run workflow" in the Actions tab
 # always rebuilds. No setup is needed: the first run happens when this file
 # reaches main.
@@ -22,11 +23,13 @@ on:
   push:
     branches: [main]
     paths:
+      - scripts/strip_bloch_sphere.py
       - scripts/assemble_docs.py
       - .github/workflows/toolkit-docs.yml
   # On a pull request that changes the pipeline: build and check only, publish nothing.
   pull_request:
     paths:
+      - scripts/strip_bloch_sphere.py
       - scripts/assemble_docs.py
       - scripts/fetch_docs.sh
       - .github/workflows/toolkit-docs.yml
@@ -40,7 +43,6 @@ concurrency:
 
 env:
   BRAGI_REPO: https://git.chalmers.se/mc2/qt/qc/bragi-quantum.git
-  BLOCH_REPO: https://git.chalmers.se/axean/bloch-sphere-rs.git
   RELEASE_TAG: toolkit-docs
   GH_TOKEN: ${{ github.token }}
 
@@ -56,8 +58,7 @@ jobs:
         id: check
         run: |
           bragi=$(git ls-remote "$BRAGI_REPO" HEAD | cut -f1)
-          bloch=$(git ls-remote "$BLOCH_REPO" HEAD | cut -f1)
-          stamp="bragi-quantum $bragi, bloch-sphere-rs $bloch, assemble_docs.py $(git hash-object scripts/assemble_docs.py)"
+          stamp="bragi-quantum $bragi, strip_bloch_sphere.py $(git hash-object scripts/strip_bloch_sphere.py), assemble_docs.py $(git hash-object scripts/assemble_docs.py)"
           published=$(gh release view "$RELEASE_TAG" --json body --jq .body 2>/dev/null || true)
           echo "stamp=$stamp" >> "$GITHUB_OUTPUT"
           if [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$stamp" = "$published" ]; then
@@ -67,11 +68,9 @@ jobs:
             echo "build=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Check out bragi-quantum and bloch-sphere-rs
+      - name: Check out bragi-quantum
         if: steps.check.outputs.build == 'true'
-        run: |
-          git clone --depth 1 "$BRAGI_REPO" bragi
-          git clone --depth 1 "$BLOCH_REPO" bloch
+        run: git clone --depth 1 "$BRAGI_REPO" bragi
 
       # --- Sphinx docs ---------------------------------------------------------
       - name: Set up uv
@@ -85,6 +84,10 @@ jobs:
         if: steps.check.outputs.build == 'true'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgl1 libegl1 libxkbcommon0
 
+      - name: Remove the Bloch-sphere widget from the docs
+        if: steps.check.outputs.build == 'true'
+        run: python3 scripts/strip_bloch_sphere.py bragi/docs
+
       - name: Build the docs
         if: steps.check.outputs.build == 'true'
         working-directory: bragi
@@ -92,30 +95,11 @@ jobs:
           uv sync --group docs
           uv run make -C docs html
 
-      # --- Bloch-sphere widget (Rust -> WebAssembly) ---------------------------
-      - name: Set up Rust for WebAssembly
-        if: steps.check.outputs.build == 'true'
-        run: |
-          rustup target add wasm32-unknown-unknown
-          curl -fsSL https://github.com/trunk-rs/trunk/releases/latest/download/trunk-x86_64-unknown-linux-gnu.tar.gz \
-            | tar -xz -C /usr/local/bin
-
-      - name: Cache the Rust build
-        if: steps.check.outputs.build == 'true'
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: bloch
-
-      - name: Build the Bloch-sphere widget
-        if: steps.check.outputs.build == 'true'
-        working-directory: bloch
-        run: trunk build --release --public-url ./
-
       # --- Publish ---------------------------------------------------------------
       - name: Assemble and package
         if: steps.check.outputs.build == 'true'
         run: |
-          python3 scripts/assemble_docs.py bragi/docs/_build/html bloch/dist
+          python3 scripts/assemble_docs.py bragi/docs/_build/html
           tar -czf toolkit-docs.tar.gz toolkit-docs
 
       - name: Keep the archive of a pull-request build
