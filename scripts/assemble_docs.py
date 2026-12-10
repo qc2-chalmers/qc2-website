@@ -8,9 +8,10 @@ Takes two local builds, made by the nightly GitHub Actions workflow
   * the interactive Bloch-sphere widget     (bloch-sphere-rs, built with trunk)
 
 and writes them to ``toolkit-docs/``, with the widget in ``toolkit-docs/_ext/``.
-The docs load the widget from the group's file share; that address is rewritten
-to the copy served by the website, and the script fails if any reference to the
-share is left, so it never appears on the published site.
+The docs load the widget from an absolute address outside the website; it is
+rewritten to the copy served by the website. The script then fails if any file
+still names a Chalmers host other than the public git.chalmers.se, so no
+internal address is ever published.
 
     python3 scripts/assemble_docs.py <docs html folder> <widget dist folder>
     python3 -m http.server   # then open http://localhost:8000/toolkit-docs/
@@ -18,6 +19,7 @@ share is left, so it never appears on the published site.
 Only the Python standard library is used.
 """
 
+import re
 import shutil
 import sys
 import tempfile
@@ -28,9 +30,11 @@ OUT_NAME = "toolkit-docs"
 OUT_DIR = ROOT / OUT_NAME
 WIDGET_DIR = "_ext/bloch-sphere-rs/"
 
-# Where the docs expect the widget, and the host that must not be published.
-WIDGET_SOURCE_URL = "https://REDACTED/bloch-sphere-rs/"
-FORBIDDEN = ("REDACTED", "REDACTED")
+# Any absolute address of a bloch-sphere-rs/ folder is where the docs load the
+# widget from; links to the public repository are left alone.
+WIDGET_URL = re.compile(r"https?://(?!git\.chalmers\.se/)[^\s\"'`<>()]+/bloch-sphere-rs/")
+CHALMERS_HOST = re.compile(rb"[a-z0-9-]+(?:\.[a-z0-9-]+)*\.chalmers\.se", re.IGNORECASE)
+PUBLIC_HOSTS = {b"git.chalmers.se"}
 TEXT_EXT = {".html", ".css", ".js", ".txt", ".json", ".xml", ".map"}
 
 
@@ -51,14 +55,19 @@ def main():
     for f in tmp.rglob("*"):
         if f.is_file() and f.suffix.lower() in TEXT_EXT:
             text = f.read_text(encoding="utf-8", errors="replace")
-            new = text.replace(WIDGET_SOURCE_URL, f"/{OUT_NAME}/{WIDGET_DIR}")
+            new = WIDGET_URL.sub(f"/{OUT_NAME}/{WIDGET_DIR}", text)
             if new != text:
                 f.write_text(new, encoding="utf-8")
 
-    leaks = sorted(str(f.relative_to(tmp)) for f in tmp.rglob("*") if f.is_file()
-                   and any(word.encode() in f.read_bytes() for word in FORBIDDEN))
+    leaks = {}
+    for f in sorted(tmp.rglob("*")):
+        if f.is_file():
+            hosts = {h.lower() for h in CHALMERS_HOST.findall(f.read_bytes())} - PUBLIC_HOSTS
+            if hosts:
+                leaks[str(f.relative_to(tmp))] = ", ".join(sorted(h.decode() for h in hosts))
     if leaks:
-        sys.exit("The file share is still referenced in: " + ", ".join(leaks))
+        sys.exit("Non-public Chalmers hosts are still referenced in:\n"
+                 + "\n".join(f"  {name}: {hosts}" for name, hosts in leaks.items()))
 
     if OUT_DIR.exists():
         shutil.rmtree(OUT_DIR)
